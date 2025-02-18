@@ -1,3 +1,48 @@
+galera-4 (26.4.21-1) unstable; urgency=medium
+
+  [ Otto Kekäläinen ]
+  * New upstream release 26.4.21. Includes multiple bug fixes, see
+    https://github.com/codership/documentation/blob/master/release-notes/release-notes-galera-26.4.21.txt
+  * Bump standards version to 4.7.0
+
+  [ Adel Belhouane ]
+  * Create user _galera in galera-arbitrator-4 instead of galera-4
+    (Closes: #1086726)
+  * Package galera-arbitrator-4 has to depend on adduser
+  * Fix garbd's -w/WORK_DIR parameter (Closes: #1088076)
+
+ -- Otto Kekäläinen <otto@debian.org>  Sun, 26 Jan 2025 18:33:42 -0800
+
+galera-4 (26.4.20-1) unstable; urgency=medium
+
+  * New upstream release 26.4.20. Includes multiple bug fixes, see
+    https://github.com/codership/documentation/blob/master/release-notes/release-notes-galera-26.4.20.txt
+  * Extend gbp.conf and write a README.source to document new upstream import
+  * Update debian/patches to be compatible with `gbp pq` which is easier
+    for contributors to use, and to avoid cumbersome `quilt`
+
+ -- Otto Kekäläinen <otto@debian.org>  Tue, 03 Sep 2024 07:47:17 -0700
+
+galera-4 (26.4.19-1) unstable; urgency=medium
+
+  * New upstream release 26.4.19. Includes multiple bug fixes, see
+    https://github.com/codership/documentation/blob/master/release-notes/release-notes-galera-26.4.19.txt
+
+ -- Otto Kekäläinen <otto@debian.org>  Sun, 21 Jul 2024 12:27:34 -0700
+
+galera-4 (26.4.18-1) unstable; urgency=medium
+
+  * Switch to upstream aware DEP-14 branch structure in gbp.conf
+  * New upstream release 26.4.18. Includes multiple bug fixes, see
+    https://github.com/codership/documentation/blob/master/release-notes/release-notes-galera-26.4.18.txt
+  * For previous release details see
+    https://github.com/codership/documentation/blob/master/release-notes/release-notes-galera-26.4.17.txt
+  * New upstream signing key 3D53839A70BC938B08CDD47F45460A518DA84635,
+    verified from 26.4.17 release notes
+  * Move service file from /lib to /usr/lib to conform with usrmerge
+
+ -- Otto Kekäläinen <otto@debian.org>  Sat, 20 Apr 2024 16:21:37 -0700
+
 galera-4 (26.4.16-2) unstable; urgency=medium
 
   * Format patches from Daniel Black to use DEP-3 patch tagging guidelines
