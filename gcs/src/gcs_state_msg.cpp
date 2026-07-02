@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2019 Codership Oy <info@codership.com>
+ * Copyright (C) 2008-2024 Codership Oy <info@codership.com>
  *
  * $Id$
  */
@@ -568,11 +568,11 @@ state_quorum_inherit (const gcs_state_msg_t* states[],
             state_report_uuids (buf, buf_len, states, states_num,
                                 GCS_NODE_STATE_NON_PRIM);
 #ifdef GCS_CORE_TESTING
-            gu_warn ("Quorum: No node with complete state:\n%s", buf);
+            gu_info ("Quorum: No node with complete state:\n%s", buf);
 #else
             /* Print buf into stderr in order to message truncation
              * of application logger. */
-            gu_warn ("Quorum: No node with complete state:");
+            gu_info ("Quorum: No node with complete state:");
             fprintf(stderr, "%s\n", buf);
 #endif /* GCS_CORE_TESTING */
             gu_free (buf);
@@ -592,7 +592,8 @@ state_quorum_inherit (const gcs_state_msg_t* states[],
                 if (buf) {
                     state_report_uuids (buf, buf_len, states, states_num,
                                         GCS_NODE_STATE_DONOR);
-                    gu_fatal("Quorum impossible: conflicting group UUIDs:\n%s");
+                    gu_fatal("Quorum impossible: conflicting group UUIDs:\n%s",
+                             buf);
                     gu_free (buf);
                 }
                 else {
@@ -696,7 +697,7 @@ state_quorum_remerge (const gcs_state_msg_t* const states[],
     struct candidate* candidates = GU_CALLOC(states_num, struct candidate);
 
     if (!candidates) {
-        gu_error ("Quorum: could not allocate %zd bytes for re-merge check.",
+        gu_error ("Quorum: could not allocate %lu bytes for re-merge check.",
                   states_num * sizeof(struct candidate));
         return NULL;
     }

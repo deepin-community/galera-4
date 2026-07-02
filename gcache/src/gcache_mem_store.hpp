@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2010-2018 Codership Oy <info@codership.com>
+ * Copyright (C) 2010-2024 Codership Oy <info@codership.com>
  */
 
 /*! @file mem store class */
@@ -26,6 +26,7 @@ namespace gcache
               size_     (0),
               allocd_   (),
               seqno2ptr_(seqno2ptr),
+              seqno_locked_(SEQNO_MAX),
               debug_    (dbg & DEBUG)
         {}
 
@@ -92,16 +93,19 @@ namespace gcache
 
         void* realloc (void* ptr, size_type size)
         {
-            BufferHeader* bh(0);
-            size_type old_size(0);
+            if (!ptr) return malloc(size);
 
-            if (ptr)
+            BufferHeader* bh(ptr2BH(ptr));
+            assert (SEQNO_NONE == bh->seqno_g);
+
+            if (!size)
             {
-                bh = ptr2BH(ptr);
-                assert (SEQNO_NONE == bh->seqno_g);
-                old_size = bh->size;
+                free(bh);
+                return nullptr;
             }
 
+            uintptr_t const orig(reinterpret_cast<uintptr_t>(bh));
+            size_type const old_size(bh->size);
             diff_type const diff_size(size - old_size);
 
             if (size > max_size_ ||
@@ -109,11 +113,11 @@ namespace gcache
 
             assert (size_ + diff_size <= max_size_);
 
+            allocd_.erase(bh);
             void* tmp = ::realloc (bh, size);
 
             if (tmp)
             {
-                allocd_.erase(bh);
                 allocd_.insert(tmp);
 
                 bh = BH_cast(tmp);
@@ -124,6 +128,13 @@ namespace gcache
 
                 return (bh + 1);
             }
+            else
+            {
+                assert(size > 0);
+                /* orginal buffer is still allocated so we need to restore it
+                 * but we can't use bh directly due to GCC warnings */
+                allocd_.insert(reinterpret_cast<BufferHeader*>(orig));
+            }
 
             return 0;
         }
@@ -131,10 +142,11 @@ namespace gcache
         void discard (BufferHeader* bh)
         {
             assert (BH_is_released(bh));
+            assert (bh->seqno_g < seqno_locked_);
 
             size_ -= bh->size;
-            ::free (bh);
             allocd_.erase(bh);
+            ::free (bh);
         }
 
         void set_max_size (size_t size) { max_size_ = size; }
@@ -146,6 +158,10 @@ namespace gcache
 
         void set_debug(int const dbg) { debug_ = dbg & DEBUG; }
 
+        void seqno_lock(seqno_t const seqno_g) { seqno_locked_ = seqno_g; }
+
+        void seqno_unlock() { seqno_locked_ = SEQNO_MAX; }
+
     private:
 
         static int const DEBUG = 1;
@@ -156,6 +172,7 @@ namespace gcache
         size_t          size_;
         std::set<void*> allocd_;
         seqno2ptr_t&    seqno2ptr_;
+        seqno_t         seqno_locked_;
         int             debug_;
     };
 }

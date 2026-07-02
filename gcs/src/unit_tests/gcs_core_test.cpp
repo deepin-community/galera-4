@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2021 Codership Oy <info@codership.com>
+ * Copyright (C) 2008-2024 Codership Oy <info@codership.com>
  *
  * $Id$
  */
@@ -36,6 +36,7 @@
  *
  */
 
+#include <inttypes.h> // PRId64
 #define GCS_STATE_MSG_ACCESS
 #include "../gcs_core.hpp"
 #include "../gcs_dummy.hpp"
@@ -371,7 +372,7 @@ core_test_init (gu::Config* config,
 
     Cache = new gcache::GCache(NULL, *config, ".");
 
-    Core = gcs_core_create (reinterpret_cast<gu_config_t*>(config),
+    Core = gcs_core_create (*config,
                             reinterpret_cast<gcache_t*>(Cache),
                             "core_test", "aaa.bbb.ccc.ddd:xxxx", 0, 0,
                             gcs_proto_ver);
@@ -506,14 +507,14 @@ START_TEST (gcs_core_test_api)
     size_t      act_size = sizeof(act3_str);
 
     action_t act_s(act, NULL, NULL, act_size, GCS_ACT_WRITESET, -1, (gu_thread_t)-1);
-    action_t act_r(act, NULL, NULL, -1, (gcs_act_type_t)-1, -1, (gu_thread_t)-1);
+    action_t act_r(act, NULL, NULL, -1, (gcs_act_type_t)GCS_ACT_UNKNOWN, -1, (gu_thread_t)-1);
     long i = 5;
 
     // test basic fragmentaiton
     while (i--) {
         long     frags    = (act_size - 1)/FRAG_SIZE + 1;
 
-        gu_info ("Iteration %ld: act: %s, size: %zu, frags: %ld",
+        gu_info ("Iteration %ld: act: %p, size: %zu, frags: %ld",
                  i, act, act_size, frags);
 
         ck_assert(!CORE_SEND_START (&act_s));
@@ -610,7 +611,7 @@ CORE_TEST_OWN (int gcs_proto_ver)
     size_t               act_size = sizeof(act2_str);
 
     action_t act_s(act, NULL, NULL, act_size, GCS_ACT_WRITESET, -1, (gu_thread_t)-1);
-    action_t act_r(act, NULL, NULL, -1, (gcs_act_type_t)-1, -1, (gu_thread_t)-1);
+    action_t act_r(act, NULL, NULL, -1, (gcs_act_type_t)GCS_ACT_UNKNOWN, -1, (gu_thread_t)-1);
 
     // Create primary and non-primary component messages
     gcs_comp_msg_t* prim     = gcs_comp_msg_new (true, false,  0, 1, 0);
@@ -656,7 +657,7 @@ CORE_TEST_OWN (int gcs_proto_ver)
     Cache->free(act_r.out);
     ck_assert(!CORE_RECV_ACT (&act_r, act_buf, act_size, GCS_ACT_WRITESET));
     ck_assert_msg(-ENOTCONN == act_r.seqno,
-                  "Expected -ENOTCONN, received %ld (%s)",
+                  "Expected -ENOTCONN, received %" PRId64 " (%s)",
                   act_r.seqno, strerror (-act_r.seqno));
 
     /*
@@ -703,7 +704,7 @@ CORE_TEST_OWN (int gcs_proto_ver)
     Cache->free(act_r.out);
     ck_assert(!CORE_RECV_ACT (&act_r, act_buf, act_size, GCS_ACT_WRITESET));
     ck_assert_msg(-ENOTCONN == act_r.seqno,
-                  "Expected -ENOTCONN, received %ld (%s)",
+                  "Expected -ENOTCONN, received %" PRId64 " (%s)",
                   act_r.seqno, strerror (-act_r.seqno));
 
     /*
@@ -722,7 +723,7 @@ CORE_TEST_OWN (int gcs_proto_ver)
     ck_assert(!CORE_SEND_END (&act_s, act_size));
     ck_assert(!CORE_RECV_ACT (&act_r, act_buf, act_size, GCS_ACT_WRITESET));
     ck_assert_msg(-ERESTART == act_r.seqno,
-                  "Expected -ERESTART, received %ld (%s)",
+                  "Expected -ERESTART, received %" PRId64 " (%s)",
                   act_r.seqno, strerror (-act_r.seqno));
 
     /*

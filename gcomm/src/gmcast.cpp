@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2009-2019 Codership Oy <info@codership.com>
+ * Copyright (C) 2009-2025 Codership Oy <info@codership.com>
  */
 
 #include "gmcast.hpp"
@@ -631,8 +631,7 @@ void gcomm::GMCast::gmcast_forget(const UUID& uuid,
                     erase_proto(pi);
                 }
             }
-            ae.set_max_retries(0);
-            ae.set_retry_cnt(1);
+            disable_reconnect(*ai);
             gu::datetime::Date now(gu::datetime::Date::monotonic());
             // Don't reduce next reconnect time if it is set greater than
             // requested
@@ -716,20 +715,15 @@ void gcomm::GMCast::handle_established(Proto* est)
     if (AddrList::value(i).retry_cnt() >
         AddrList::value(i).max_retries())
     {
-        log_warn << "discarding established (time wait) "
-                 << est->remote_uuid()
-                 << " (" << est->remote_addr() << ") ";
+        log_info << "discarding connection " << est->remote_uuid() << " ("
+                 << est->remote_addr() << ") "
+                 << "after " << AddrList::value(i).retry_cnt() << " retries";
         erase_proto(proto_map_->find(est->socket()->id()));
         update_addresses();
         return;
     }
 
-    // send_up(Datagram(), p->remote_uuid());
-
-    // init retry cnt to -1 to avoid unnecessary logging at first attempt
-    // max retries will be readjusted in handle stable view
-    AddrList::value(i).set_retry_cnt(-1);
-    AddrList::value(i).set_max_retries(max_initial_reconnect_attempts_);
+    enable_reconnect(*i);
 
     // Cleanup all previously established entries with same
     // remote uuid. It is assumed that the most recent connection
@@ -970,11 +964,7 @@ void gcomm::GMCast::update_addresses()
 
                     AddrEntry& ae(AddrList::value(pi));
 
-                    // init retry cnt to -1 to avoid unnecessary logging
-                    // at first attempt
-                    // max retries will be readjusted in handle stable view
-                    ae.set_retry_cnt(-1);
-                    ae.set_max_retries(max_initial_reconnect_attempts_);
+                    enable_reconnect(*pi);
 
                     // Add some randomness for first reconnect to avoid
                     // simultaneous connects
@@ -1111,16 +1101,38 @@ void gcomm::GMCast::reconnect()
     }
 }
 
+void gcomm::GMCast::disable_reconnect(AddrList::value_type& entry)
+{
+    log_debug << "Disabling reconnect for " << entry.first;
+    entry.second.set_max_retries(0);
+    entry.second.set_retry_cnt(1);
+}
+
+void gcomm::GMCast::enable_reconnect(AddrList::value_type& entry)
+{
+    if (entry.second.retry_cnt() == -1)
+    {
+        return;
+    }
+    log_debug << "Enabling reconnect for " << entry.first;
+    /* Initialize retry cnt to -1 in order to avoid unnecessary logging
+     * at the first connect attempt.
+     * Initial reconnect attempts is limited to terminate reconnection
+     * attempts early if the peer becomes unresponsive. The max retries
+     * is adjusted into higher value in handle_stable_view() once it is
+     * known that the peer has become part of the stable view. */
+    entry.second.set_retry_cnt(-1);
+    entry.second.set_max_retries(max_initial_reconnect_attempts_);
+}
+
 namespace
 {
     class CmpUuidCounts
     {
     public:
-        CmpUuidCounts(const std::set<gcomm::UUID>& uuids,
-                      gcomm::SegmentId preferred_segment)
+        CmpUuidCounts(const std::set<gcomm::UUID>& uuids)
             :
-            uuids_(uuids),
-            preferred_segment_(preferred_segment)
+            uuids_(uuids)
         { }
 
         size_t count(const gcomm::gmcast::Proto* p) const
@@ -1145,19 +1157,97 @@ namespace
         bool operator()(const gcomm::gmcast::Proto* a,
                         const gcomm::gmcast::Proto* b) const
         {
-            size_t ac(count(a));
-            size_t bc(count(b));
-            // if counts are equal, prefer peer from the same segment
-            return (ac < bc ||
-                    (ac == bc && a->remote_segment() != preferred_segment_));
+            const size_t ac = count(a);
+            const size_t bc = count(b);
+            return (ac < bc);
         }
 
     private:
         const std::set<gcomm::UUID>& uuids_;
-        gcomm::SegmentId preferred_segment_;
     };
 }
 
+gcomm::GMCast::RelaySet
+gcomm::GMCast::compute_relay_set(const std::set<Proto*>& proto_set,
+                                 std::set<gcomm::UUID>& nonlive_uuids,
+                                 uint8_t segment)
+{
+    std::set<RelayEntry> relay_set;
+
+    /* Primary set: nodes in the same segment that are not in the
+     * nonlive_uuids set. */
+    std::set<Proto*> primary_set;
+    std::copy_if(proto_set.begin(), proto_set.end(),
+                 std::inserter(primary_set, primary_set.end()),
+                 [segment, &nonlive_uuids](Proto* p)
+                 {
+                     return p->remote_segment() == segment
+                            && nonlive_uuids.count(p->remote_uuid()) == 0;
+                 });
+
+    populate_relay_set(nonlive_uuids, primary_set, relay_set);
+    if (not nonlive_uuids.empty())
+    {
+        /* Secondary set: nodes in other segments that are not in the
+         * nonlive_uuids set. */
+        std::set<Proto*> secondary_set;
+        std::copy_if(proto_set.begin(), proto_set.end(),
+                     std::inserter(secondary_set, secondary_set.end()),
+                     [segment, &nonlive_uuids](Proto* p)
+                     {
+                         return p->remote_segment() != segment
+                                && nonlive_uuids.count(p->remote_uuid()) == 0;
+                     });
+
+        populate_relay_set(nonlive_uuids, secondary_set, relay_set);
+    }
+    return relay_set;
+}
+
+void gcomm::GMCast::populate_relay_set(
+    std::set<gcomm::UUID>& nonlive_uuids,
+    std::set<gcomm::gmcast::Proto*>& lookup_set,
+    gcomm::GMCast::RelaySet& relay_set)
+{
+    while (nonlive_uuids.empty() == false && lookup_set.empty() == false)
+    {
+        const auto maxel
+            = std::max_element(lookup_set.begin(), lookup_set.end(),
+                               CmpUuidCounts(nonlive_uuids));
+        Proto* p = *maxel;
+        log_debug << "relay set maxel :" << *p
+                  << " count: " << CmpUuidCounts(nonlive_uuids).count(p);
+
+        bool link_found = false;
+        const LinkMap& lm = p->link_map();
+        /* Check if any of the links provide reachability to a node in
+         * the nonlive_uuids set. */
+        for (const auto& link : lm)
+        {
+            if (nonlive_uuids.erase(link.uuid()) > 0)
+            {
+                link_found = true;
+            }
+        }
+
+        /* Only add link if it provides reachability to a node in the
+         * nonlive_uuids set. */
+        if (link_found)
+        {
+            relay_set.insert(RelayEntry(p, p->socket().get()));
+            lookup_set.erase(maxel);
+        }
+        else
+        {
+            /* As links were not found, max_element must have returned a
+             * link with zero connections to nonlive_uuids. Therefore
+             * there are no candidates left to improve the reachability
+             * and the loop can be terminated. */
+            assert(CmpUuidCounts(nonlive_uuids).count(p) == 0);
+            break;
+        }
+    }
+}
 
 void gcomm::GMCast::check_liveness()
 {
@@ -1232,15 +1322,15 @@ void gcomm::GMCast::check_liveness()
         if (ae.retry_cnt()             <= ae.max_retries() &&
             live_uuids.find(ae.uuid()) == live_uuids.end())
         {
-            // log_info << self_string()
-            // << " missing live proto entry for " << ae.uuid();
+            log_debug << self_string()
+                      << " missing live proto entry for " << ae.uuid();
             nonlive_uuids.insert(ae.uuid());
             nonlive_peers += AddrList::key(i) + " ";
             should_relay = true;
         }
         else if (ae.last_connect() + peer_timeout_ > now)
         {
-            log_debug << "continuing relaying for "
+            log_debug << "continuing relaying to " << i->first << " for "
                       << (ae.last_connect() + peer_timeout_ - now);
             should_relay = true;
         }
@@ -1250,9 +1340,12 @@ void gcomm::GMCast::check_liveness()
     {
         if (relaying_ == false)
         {
-            log_info << self_string()
-                     << " turning message relay requesting on, nonlive peers: "
-                     << nonlive_peers;
+            if (not nonlive_uuids.empty())
+            {
+                log_info << self_string()
+                         << " turning message relay requesting on, nonlive peers: "
+                         << nonlive_peers;
+            }
             relaying_ = true;
         }
         relay_set_.clear();
@@ -1267,27 +1360,7 @@ void gcomm::GMCast::check_liveness()
                 proto_set.insert(p);
             }
         }
-        // find minimal set of proto entries required to reach maximum set
-        // of nonlive peers
-        while (nonlive_uuids.empty() == false &&
-               proto_set.empty() == false)
-        {
-            std::set<Proto*>::iterator maxel(
-                std::max_element(proto_set.begin(),
-                                 proto_set.end(), CmpUuidCounts(nonlive_uuids, segment_)));
-            Proto* p(*maxel);
-            log_debug << "relay set maxel :" << *p << " count: "
-                      << CmpUuidCounts(nonlive_uuids, segment_).count(p);
-
-            relay_set_.insert(RelayEntry(p, p->socket().get()));
-            const LinkMap& lm(p->link_map());
-            for (LinkMap::const_iterator lm_i(lm.begin()); lm_i != lm.end();
-                 ++lm_i)
-            {
-                nonlive_uuids.erase((*lm_i).uuid());
-            }
-            proto_set.erase(maxel);
-        }
+        relay_set_ = compute_relay_set(proto_set, nonlive_uuids, segment_);
     }
     else if (relaying_ == true && should_relay == false)
     {
@@ -1779,6 +1852,15 @@ void gcomm::GMCast::handle_stable_view(const View& view)
     }
 }
 
+void gcomm::GMCast::handle_allow_connect(const UUID& uuid)
+{
+    auto it = std::find_if(remote_addrs_.begin(), remote_addrs_.end(),
+                            AddrListUUIDCmp(uuid));
+    if (it != remote_addrs_.end())
+    {
+        enable_reconnect(*it);
+    }
+}
 
 void gcomm::GMCast::handle_evict(const UUID& uuid)
 {
@@ -1810,9 +1892,7 @@ void gcomm::GMCast::add_or_del_addr(const std::string& val)
         log_info << "inserting address '" << addr << "'";
         insert_address(addr, UUID(), remote_addrs_);
         AddrList::iterator ai(remote_addrs_.find(addr));
-        AddrList::value(ai).set_max_retries(
-            max_initial_reconnect_attempts_);
-        AddrList::value(ai).set_retry_cnt(-1);
+        enable_reconnect(*ai);
     }
     else if (val.compare(0, 4, "del:") == 0)
     {
@@ -1832,8 +1912,7 @@ void gcomm::GMCast::add_or_del_addr(const std::string& val)
                 }
             }
             AddrEntry& ae(AddrList::value(ai));
-            ae.set_max_retries(0);
-            ae.set_retry_cnt(1);
+            disable_reconnect(*ai);
             ae.set_next_reconnect(gu::datetime::Date::monotonic() + time_wait_);
             update_addresses();
         }

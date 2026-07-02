@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2020 Codership Oy <info@codership.com>
+ * Copyright (C) 2008-2025 Codership Oy <info@codership.com>
  *
  * $Id$
  */
@@ -8,6 +8,7 @@
 #include "gcs_gcache.hpp"
 #include "gcs_priv.hpp"
 #include "gcs_code_msg.hpp"
+#include "gcs_error.hpp"
 
 #include <gu_logger.hpp>
 #include <gu_macros.hpp>
@@ -15,16 +16,22 @@
 
 #include <errno.h>
 
+#include <cinttypes>
 #include <limits>
 
+std::string const GCS_STATELESS_KEY("gcs.stateless");
+bool        const GCS_STATELESS_DEFAULT(false);
 std::string const GCS_VOTE_POLICY_KEY("gcs.vote_policy");
 uint8_t     const GCS_VOTE_POLICY_DEFAULT(0);
 
-void gcs_group_register(gu::Config* cnf)
+void gcs_group::register_params(gu::Config& cnf)
 {
-    cnf->add(GCS_VOTE_POLICY_KEY,
-             gu::Config::Flag::read_only |
-             gu::Config::Flag::type_integer);
+    cnf.add(GCS_STATELESS_KEY,
+            gu::Config::Flag::read_only |
+            gu::Config::Flag::type_bool);
+    cnf.add(GCS_VOTE_POLICY_KEY,
+            gu::Config::Flag::read_only |
+            gu::Config::Flag::type_integer);
 }
 
 const char* gcs_group_state_str[GCS_GROUP_STATE_MAX] =
@@ -35,6 +42,11 @@ const char* gcs_group_state_str[GCS_GROUP_STATE_MAX] =
     "PRIMARY"
 };
 
+static bool
+group_conf_stateless_flag(gu::Config& cnf)
+{
+    return cnf.get(GCS_STATELESS_KEY, GCS_STATELESS_DEFAULT);
+}
 
 uint8_t gcs_group_conf_to_vote_policy(gu::Config& cnf)
 {
@@ -50,49 +62,49 @@ uint8_t gcs_group_conf_to_vote_policy(gu::Config& cnf)
     return i;
 }
 
-int
-gcs_group_init (gcs_group_t* group, gu::Config* const cnf, gcache_t* const cache,
-                const char* node_name, const char* inc_addr,
-                gcs_proto_t const gcs_proto_ver, int const repl_proto_ver,
-                int const appl_proto_ver)
-{
-    // here we also create default node instance.
-    group->cache        = cache;
-    group->act_id_      = GCS_SEQNO_ILL;
-    group->conf_id      = GCS_SEQNO_ILL;
-    group->state_uuid   = GU_UUID_NIL;
-    group->group_uuid   = GU_UUID_NIL;
-    group->num          = 0;
-    group->my_idx       = -1;
-    group->my_name      = strdup(node_name ? node_name : NODE_NO_NAME);
-    group->my_address   = strdup(inc_addr  ? inc_addr  : NODE_NO_ADDR);
-    group->state        = GCS_GROUP_NON_PRIMARY;
-    group->last_applied = group->act_id_;
-    group->last_node    = -1;
-    group->vote_request_seqno = GCS_NO_VOTE_SEQNO;
-    group->vote_result  = (VoteResult){ GCS_NO_VOTE_SEQNO, 0 };
-    group->vote_history = new VoteHistory;
-    group->vote_policy  = gcs_group_conf_to_vote_policy(*cnf);
-    group->frag_reset   = true; // just in case
-    group->nodes        = NULL;
-    group->prim_uuid    = GU_UUID_NIL;
-    group->prim_seqno   = GCS_SEQNO_ILL;
-    group->prim_num     = 0;
-    group->prim_state   = GCS_NODE_STATE_NON_PRIM;
-    group->prim_gcs_ver  = 0;
-    group->prim_repl_ver = 0;
-    group->prim_appl_ver = 0;
+gcs_group::gcs_group(gu::Config&  cnf,
+                     gcache_t*    cache,
+                     const char*  node_name, ///< can be null
+                     const char*  inc_addr,  ///< can be null
+                     gcs_proto_t  gcs_proto_ver,
+                     int          repl_proto_ver,
+                     int          appl_proto_ver)
+    :
+    cache         (cache),
+    cnf           (cnf),
+    act_id_       (GCS_SEQNO_ILL),
+    conf_id       (GCS_SEQNO_ILL),
+    state_uuid    (GU_UUID_NIL),
+    group_uuid    (GU_UUID_NIL),
+    num           (0),
+    my_idx        (-1),
+    my_name       (strdup(node_name ? node_name : NODE_NO_NAME)),
+    my_address    (strdup(inc_addr  ? inc_addr  : NODE_NO_ADDR)),
+    state         (GCS_GROUP_NON_PRIMARY),
+    last_applied  (act_id_),
+    last_node     (-1),
+    vote_request_seqno (GCS_NO_VOTE_SEQNO),
+    vote_result   ((VoteResult){ GCS_NO_VOTE_SEQNO, 0 }),
+    vote_history  (),
+    vote_policy   (gcs_group_conf_to_vote_policy(cnf)),
+    frag_reset    (true), // just in case
+    stateless     (group_conf_stateless_flag(cnf)),
+    nodes         (NULL),
+    prim_uuid     (GU_UUID_NIL),
+    prim_seqno    (GCS_SEQNO_ILL),
+    prim_num      (0),
+    prim_state    (GCS_NODE_STATE_NON_PRIM),
+    prim_gcs_ver  (0),
+    prim_repl_ver (0),
+    prim_appl_ver (0),
 
-    *(gcs_proto_t*)&group->gcs_proto_ver = gcs_proto_ver;
-    *(int*)&group->repl_proto_ver = repl_proto_ver;
-    *(int*)&group->appl_proto_ver = appl_proto_ver;
+    gcs_proto_ver (gcs_proto_ver),
+    repl_proto_ver(repl_proto_ver),
+    appl_proto_ver(appl_proto_ver),
 
-    group->quorum = GCS_QUORUM_NON_PRIMARY;
-
-    group->last_applied_proto_ver = -1;
-
-    return 0;
-}
+    quorum        (GCS_QUORUM_NON_PRIMARY),
+    last_applied_proto_ver(-1)
+{}
 
 int
 gcs_group_init_history (gcs_group_t*    group,
@@ -134,19 +146,20 @@ group_nodes_init (const gcs_group_t* group, const gcs_comp_msg_t* comp)
 
             if (my_idx != i) {
                 gcs_node_init (&ret[i], group->cache, memb->id,
-                               NULL, NULL, -1, -1, -1, memb->segment);
+                               NULL, NULL, -1, -1, -1, memb->segment, false);
             }
             else { // this node
                 gcs_node_init (&ret[i], group->cache, memb->id,
                                group->my_name, group->my_address,
                                group->gcs_proto_ver, group->repl_proto_ver,
-                               group->appl_proto_ver, memb->segment);
+                               group->appl_proto_ver, memb->segment,
+                               group->stateless);
             }
             assert(ret[i].last_applied == GCS_SEQNO_NIL);
         }
     }
     else {
-        gu_error ("Could not allocate %ld x %z bytes", nodes_num,
+        gu_error ("Could not allocate %ld x %zu bytes", nodes_num,
                   sizeof(gcs_node_t));
     }
     return ret;
@@ -179,7 +192,11 @@ gcs_group_free (gcs_group_t* group)
     if (group->my_name)    free ((char*)group->my_name);
     if (group->my_address) free ((char*)group->my_address);
     group_nodes_free (group);
-    delete group->vote_history;
+}
+
+gcs_group::~gcs_group()
+{
+    gcs_group_free(this);
 }
 
 /* Reset nodes array without breaking the statistics */
@@ -201,24 +218,27 @@ group_nodes_reset (gcs_group_t* group)
 }
 
 /*! @return false
- *  if the node is arbitrator and must not be counted in commit cut */
+ *  if the node is stateless and must not be counted in commit cut */
 static inline bool
-group_count_arbitrator(const gcs_group_t& group, const gcs_node_t& node)
+group_count_stateless(const gcs_group_t& group, const gcs_node_t& node)
 {
-    return (!(group.quorum.gcs_proto_ver > 0 && node.arbitrator));
+    return (!(group.quorum.gcs_proto_ver > 0 && node.stateless));
 }
 
 /*! @return true if the node should be counted in commit cut calculations */
 static inline bool
 group_count_last_applied(const gcs_group_t& group, const gcs_node_t& node)
 {
-    return (node.count_last_applied && group_count_arbitrator(group, node));
+    return (node.count_last_applied && group_count_stateless(group, node));
 }
 
 /* Find node with the smallest last_applied */
 static inline void
 group_redo_last_applied (gcs_group_t* group)
 {
+    /* protocols 2-3-4 had error in commit cut recalculation */
+    bool const proto_cond(group->quorum.gcs_proto_ver > 4 ||
+                          group->quorum.gcs_proto_ver < 2);
     gu_seqno_t last_applied = GU_LLONG_MAX;
     int        last_node    = -1;
     int        n;
@@ -230,8 +250,8 @@ group_redo_last_applied (gcs_group_t* group)
         assert( 0  < group->last_applied_proto_ver ||
                -1 == group->last_applied_proto_ver /* for unit tests */);
 
-        log_debug << "last_last_applied[" << n << "]: "
-                  << node->id << ", " << node->last_applied << ", "
+        log_debug << "last_last_applied[" << group->nodes[n].name << "]: "
+                  << node->id << ", " << node->last_applied << ", count: "
                   << (group_count_last_applied(*group, *node) ? "yes" : "no");
 
         /* NOTE: It is crucial for consistency that last_applied algorithm
@@ -254,7 +274,7 @@ group_redo_last_applied (gcs_group_t* group)
                          << " below the current " << group->last_applied;
             }
 #endif /* NDEBUG */
-            if (seqno >= group->last_applied || group->quorum.gcs_proto_ver < 2)
+            if (proto_cond || seqno >= group->last_applied)
             {
                 last_applied = seqno;
                 last_node    = n;
@@ -280,14 +300,21 @@ group_redo_last_applied (gcs_group_t* group)
     }
 
     if (gu_likely (last_node >= 0)) {
-        assert(last_applied >= group->last_applied ||
-               group->quorum.gcs_proto_ver < 2);
-        group->last_applied = last_applied;
-        group->last_node    = last_node;
+        assert(last_applied < GU_LLONG_MAX);
+        assert(last_applied >= group->last_applied || proto_cond);
+        /* make sure group-wide last applied is monotonically increasing:
+         * newly SYNCED node may temporarily result in lower last_applied. */
+        if (last_applied > group->last_applied ||
+            group->quorum.gcs_proto_ver < 2)
+        {
+            group->last_applied = last_applied;
+        }
+        /* should always be the most lagging node to trigger recalculation ASAP*/
+        group->last_node = last_node;
     }
 
     log_debug << "final last_applied on " << group->nodes[group->my_idx].name
-              << "): " << group->last_applied;
+              << ": " << group->last_applied;
 }
 
 static void
@@ -311,7 +338,7 @@ group_go_non_primary (gcs_group_t* group)
     // what else? Do we want to change anything about the node here?
 }
 
-static void
+static int
 group_check_proto_ver(gcs_group_t* group)
 {
     assert(group->quorum.primary); // must be called only on primary CC
@@ -322,8 +349,8 @@ group_check_proto_ver(gcs_group_t* group)
 #define GROUP_CHECK_NODE_PROTO_VER(LEVEL)                               \
     if (node.LEVEL < group->quorum.LEVEL) {                             \
         gu_fatal("Group requested %s: %d, max supported by this node: %d." \
-                 "Upgrade the node before joining this group."          \
-                 "Need to abort.",                                      \
+                 " Upgrade the node before joining this group."         \
+                 " Must abort.",                                        \
                  #LEVEL, group->quorum.LEVEL, node.LEVEL);              \
         fail = true;                                                    \
     }
@@ -334,12 +361,14 @@ group_check_proto_ver(gcs_group_t* group)
 
 #undef GROUP_CHECK_NODE_PROTO_VER
 
-    if (fail) gu_abort();
+    if (fail) return -ENOTRECOVERABLE;
+
+    return 0;
 }
 
 static const char group_empty_id[GCS_COMP_MEMB_ID_MAX_LEN + 1] = { 0, };
 
-static void
+static int
 group_check_donor (gcs_group_t* group)
 {
     gcs_node_state_t const my_state = group->nodes[group->my_idx].status;
@@ -355,20 +384,20 @@ group_check_donor (gcs_group_t* group)
             if (i != group->my_idx &&
                 !memcmp (donor_id, group->nodes[i].id,
                          sizeof (group->nodes[i].id)))
-                return;
+                return 0;
         }
 
         gu_warn ("Donor %s is no longer in the group. State transfer cannot "
-                 "be completed, need to abort. Aborting...", donor_id);
+                 "be completed, need to abort.", donor_id);
 
-        gu_abort();
+        return -ENOTRECOVERABLE;
     }
 
-    return;
+    return 0;
 }
 
 /*! Processes state messages and sets group parameters accordingly */
-static void
+static int
 group_post_state_exchange (gcs_group_t* group)
 {
     const gcs_state_msg_t* states[group->num];
@@ -387,7 +416,7 @@ group_post_state_exchange (gcs_group_t* group)
             (new_exchange &&
              gu_uuid_compare (&group->state_uuid,
                               gcs_state_msg_uuid(states[i]))))
-            return; // not all states from THIS state exch. received, wait
+            return 0; // not all states from THIS state exch. received, wait
     }
     gu_debug ("STATE EXCHANGE: " GU_UUID_FORMAT " complete.",
               GU_UUID_ARGS(&group->state_uuid));
@@ -405,7 +434,7 @@ group_post_state_exchange (gcs_group_t* group)
     }
     else {
         gu_fatal ("Negative quorum version: %d", quorum->version);
-        gu_abort();
+        return -ENOTRECOVERABLE;
     }
 
     // Update each node state based on quorum outcome:
@@ -427,7 +456,7 @@ group_post_state_exchange (gcs_group_t* group)
                          (long long)group->act_id_, (long long)quorum->act_id,
                          (long long)(group->act_id_ - quorum->act_id));
                 group->state  = GCS_GROUP_INCONSISTENT;
-                return;
+                return 0;
             }
             group->state      = GCS_GROUP_PRIMARY;
             group->act_id_    = quorum->act_id;
@@ -436,8 +465,10 @@ group_post_state_exchange (gcs_group_t* group)
             group->prim_uuid  = group->state_uuid;
             group->state_uuid = GU_UUID_NIL;
 
-            if (quorum->gcs_proto_ver >= 2) // see below for older version
+            if (quorum->gcs_proto_ver == 2) // see below for other versions
             {
+                /* version 2 was a mistake, but we can't eliminate this code
+                 * path for the sake of backward compatibility */
                 assert(quorum->last_applied >= 0);
                 group->last_applied = quorum->last_applied;
             }
@@ -465,11 +496,10 @@ group_post_state_exchange (gcs_group_t* group)
         GROUP_UPDATE_PROTO_VER(appl);
 #undef GROUP_UPDATE_PROTO_VER
 
-        if (quorum->gcs_proto_ver < 2) // see above for newer version
+        if (quorum->gcs_proto_ver != 2) // see above for version 2
         {
             group_redo_last_applied(group);
         }
-        // votes will be recounted on CC action creation
     }
     else {
         // non-primary configuration
@@ -479,10 +509,10 @@ group_post_state_exchange (gcs_group_t* group)
     gu_info ("Quorum results:"
              "\n\tversion    = %u,"
              "\n\tcomponent  = %s,"
-             "\n\tconf_id    = %lld,"
-             "\n\tmembers    = %d/%d (joined/total),"
-             "\n\tact_id     = %lld,"
-             "\n\tlast_appl. = %lld,"
+             "\n\tconf_id    = %" PRId64 ","
+             "\n\tmembers    = %ld/%ld (joined/total),"
+             "\n\tact_id     = %" PRId64 ","
+             "\n\tlast_appl. = %" PRId64 ","
              "\n\tprotocols  = %d/%d/%d (gcs/repl/appl),"
              "\n\tvote policy= %d,"
              "\n\tgroup UUID = " GU_UUID_FORMAT,
@@ -497,19 +527,22 @@ group_post_state_exchange (gcs_group_t* group)
              int(quorum->vote_policy),
              GU_UUID_ARGS(&quorum->group_uuid));
 
-    if (quorum->primary) group_check_proto_ver(group);
-    group_check_donor(group);
+    if (quorum->primary) {
+        int const err(group_check_proto_ver(group));
+        if (err) return err;
+    }
+    return group_check_donor(group);
 }
 
 // does basic sanity check of the component message (in response to #145)
-static void
+static int
 group_check_comp_msg (bool prim, long my_idx, long members)
 {
     if (my_idx >= 0) {
-        if (my_idx < members) return;
+        if (my_idx < members) return 0;
     }
     else {
-        if (!prim && (0 == members)) return;
+        if (!prim && (0 == members)) return 0;
     }
 
     gu_fatal ("Malformed component message from backend: "
@@ -517,7 +550,7 @@ group_check_comp_msg (bool prim, long my_idx, long members)
               prim ? "PRIMARY" : "NON-PRIMARY", my_idx, members);
 
     assert (0);
-    gu_abort ();
+    return -ENOTRECOVERABLE;
 }
 
 gcs_group_state_t
@@ -532,7 +565,10 @@ gcs_group_handle_comp_msg (gcs_group_t* group, const gcs_comp_msg_t* comp)
     const long new_my_idx    = gcs_comp_msg_self     (comp);
     const long new_nodes_num = gcs_comp_msg_num      (comp);
 
-    group_check_comp_msg (prim_comp, new_my_idx, new_nodes_num);
+    {
+        int const err(group_check_comp_msg(prim_comp, new_my_idx,new_nodes_num));
+        if (err) return gcs_group_state_t(err);
+    }
 
     if (new_my_idx >= 0) {
         gu_info ("New COMPONENT: primary = %s, bootstrap = %s, my_idx = %ld, "
@@ -542,7 +578,7 @@ gcs_group_handle_comp_msg (gcs_group_t* group, const gcs_comp_msg_t* comp)
         new_nodes = group_nodes_init (group, comp);
 
         if (!new_nodes) {
-            gu_fatal ("Could not allocate memory for %ld-node component.",
+            gu_fatal ("Could not allocate memory for %d-node component.",
                       gcs_comp_msg_num (comp));
             assert(0);
             return (gcs_group_state_t)-ENOMEM;
@@ -665,7 +701,8 @@ gcs_group_handle_comp_msg (gcs_group_t* group, const gcs_comp_msg_t* comp)
             if (GCS_GROUP_PRIMARY == group->state) {
                 /* since we don't have any new nodes since last PRIMARY,
                    we skip state exchange */
-                group_post_state_exchange (group);
+                int const err(group_post_state_exchange(group));
+                if (err) return gcs_group_state_t(err);
             }
         }
 
@@ -691,7 +728,7 @@ gcs_group_handle_uuid_msg  (gcs_group_t* group, const gcs_recv_msg_t* msg)
     }
     else {
         gu_warn ("Stray state UUID msg: " GU_UUID_FORMAT
-                 " from node %ld (%s), current group state %s",
+                 " from node %d (%s), current group state %s",
                  GU_UUID_ARGS((gu_uuid_t*)msg->buf),
                  msg->sender_idx, group->nodes[msg->sender_idx].name,
                  gcs_group_state_str[group->state]);
@@ -721,11 +758,12 @@ gcs_group_handle_state_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
                 gu_debug("%s", state_str);
 
                 gcs_node_record_state (&group->nodes[msg->sender_idx], state);
-                group_post_state_exchange (group);
+                int const err(group_post_state_exchange(group));
+                if (err) return gcs_group_state_t(err);
             }
             else {
                 gu_debug ("STATE EXCHANGE: stray state msg: " GU_UUID_FORMAT
-                          " from node %ld (%s), current state UUID: "
+                          " from node %d (%s), current state UUID: "
                           GU_UUID_FORMAT,
                           GU_UUID_ARGS(state_uuid),
                           msg->sender_idx, gcs_state_msg_name(state),
@@ -736,7 +774,7 @@ gcs_group_handle_state_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
             }
         }
         else {
-            gu_warn ("Could not parse state message from node %d",
+            gu_warn ("Could not parse state message from node %d, %s",
                      msg->sender_idx, group->nodes[msg->sender_idx].name);
         }
     }
@@ -812,6 +850,12 @@ gcs_group_handle_last_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
     gcs_node_set_last_applied (&group->nodes[msg->sender_idx], gtid.seqno());
     assert(group->nodes[msg->sender_idx].last_applied >= 0);
 
+    log_debug << "Got last applied " << gtid.seqno() << " from "
+              << msg->sender_idx << " (" << group->nodes[msg->sender_idx].name
+              << "). Last node: " << group->last_node << " ("
+              << (group->last_node >= 0 ?
+                  group->nodes[group->last_node].name : " ") << ")";
+
     if (msg->sender_idx == group->last_node   &&
         gtid.seqno()    >  group->last_applied) {
         /* node that was responsible for the last value, has changed it.
@@ -821,7 +865,7 @@ gcs_group_handle_last_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
         group_redo_last_applied (group);
 
         if (old_val < group->last_applied) {
-            gu_debug ("New COMMIT CUT %lld on %d after %lld from %d",
+            gu_debug ("New COMMIT CUT %lld on %ld after %lld from %d",
                       (long long)group->last_applied, group->my_idx,
                       (long long)gtid.seqno(), msg->sender_idx);
             return group->last_applied;
@@ -835,7 +879,7 @@ gcs_group_handle_last_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
 static inline bool
 group_count_votes(const gcs_node_t& node)
 {
-    return (node.count_last_applied && !node.arbitrator);
+    return (node.count_last_applied && !node.stateless);
 }
 
 /* true if last vote was updated, false if not */
@@ -970,7 +1014,7 @@ group_recount_votes (gcs_group_t& group)
         // record voting result in the history for later
         std::pair<gu::GTID,int64_t> const val(vote_gtid, win_vote);
         std::pair<VoteHistory::iterator, bool> const res
-                    (group.vote_history->insert(val));
+                    (group.vote_history.insert(val));
         if (false == res.second)
         {
             assert(0);
@@ -999,8 +1043,15 @@ gcs_group_handle_vote_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
         return ret;
     }
 
-    if (gtid.uuid() == group->group_uuid &&
-        gtid.seqno() > group->vote_result.seqno)
+    /* If either group-wide vote seqno or last applied are greater than the
+       request seqno, the vote has either happened already or there was no
+       need (i.e. all other members had a success). */
+    gcs_seqno_t const min_seqno =
+        group->quorum.gcs_proto_ver >= 4
+        ? std::max(group->last_applied, group->vote_result.seqno)
+        : group->vote_result.seqno;
+
+    if (gtid.uuid() == group->group_uuid && gtid.seqno() > min_seqno)
     {
         const char* const data
             (gcs::core::CodeMsg::serial_size() < msg->size ?
@@ -1013,7 +1064,8 @@ gcs_group_handle_vote_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
                  << gtid << ',' << gu::PrintBase<>(code) << ": "
                  << (code ? (data ? data : "(null)") : "Success");
 
-        gcs_node_set_vote (&sender, gtid.seqno(), code);
+        gcs_node_set_vote (&sender, gtid.seqno(), code,
+                           group->quorum.gcs_proto_ver);
 
         if (group_recount_votes(*group))
         {
@@ -1045,11 +1097,11 @@ gcs_group_handle_vote_msg (gcs_group_t* group, const gcs_recv_msg_t* msg)
         msg << "Recovering vote result from history: " << gtid;
 
         int64_t result(0);
-        VoteHistory::iterator it(group->vote_history->find(gtid));
-        if (group->vote_history->end() != it)
+        VoteHistory::iterator it(group->vote_history.find(gtid));
+        if (group->vote_history.end() != it)
         {
             result = it->second;
-            group->vote_history->erase(it);
+            group->vote_history.erase(it);
             msg << ',' << gu::PrintBase<>(result);
         }
         else
@@ -1155,15 +1207,16 @@ gcs_group_handle_join_msg  (gcs_group_t* group, const gcs_recv_msg_t* msg)
             }
         }
 
-        if (j == group->num) {
-            gu_warn ("Could not find peer: %s", peer_id);
+        if (j == group->num && strlen(peer_id)) {
+            /* This can happen if the 'peer' is no longer in group. */
+            gu_info ("Could not find peer: %s", peer_id);
         }
 
         if (code < 0) {
-            gu_warn ("%d.%d (%s): State transfer %s %d.%d (%s) failed: %d (%s)",
+            gu_warn ("%d.%d (%s): State transfer %s %d.%d (%s) failed: %s",
                      sender_idx, sender->segment, sender->name, st_dir,
                      peer_idx, peer ? peer->segment : -1, peer_name,
-                     (int)code, strerror((int)-code));
+                     gcs_state_transfer_error_str((int)-code));
 
             if (from_donor && peer_idx == group->my_idx &&
                 GCS_NODE_STATE_JOINER == group->nodes[peer_idx].status) {
@@ -1205,8 +1258,14 @@ gcs_group_handle_join_msg  (gcs_group_t* group, const gcs_recv_msg_t* msg)
             gu_warn("Rejecting JOIN message from %d.%d (%s): new State Transfer"
                     " required.", sender_idx, sender->segment, sender->name);
         }
-        else {
-            // should we freak out and throw an error?
+        else if (GCS_NODE_STATE_SYNCED != sender->status &&
+                 GCS_NODE_STATE_JOINED != sender->status) {
+            /* According to comments in gcs_join(), sending of JOIN messages
+             * is always allowed when not in JOINER state. This may lead to
+             * duplicate joins of which some can be received in JOINED or
+             * SYNCED state. This is expected, so the warning is not printed if
+             * the state is JOINED or SYNCED, but we'll keep it for other
+             * states to catch possible errors in sender logic. */
             gu_warn("Protocol violation. JOIN message sender %d.%d (%s) is not "
                     "in state transfer (%s). Message ignored.",
                     sender_idx, sender->segment, sender->name,
@@ -1238,7 +1297,7 @@ gcs_group_handle_sync_msg  (gcs_group_t* group, const gcs_recv_msg_t* msg)
          GCS_NODE_STATE_DONOR == sender->status)) {
 
         sender->status = GCS_NODE_STATE_SYNCED;
-        sender->count_last_applied = group_count_arbitrator(*group, *sender);
+        sender->count_last_applied = group_count_stateless(*group, *sender);
 
         group_redo_last_applied (group); //from now on this node must be counted
 
@@ -1275,7 +1334,7 @@ group_node_is_stateful (const gcs_group_t* group, const gcs_node_t* node)
         return strcmp (node->name, GCS_ARBITRATOR_NAME);
     }
     else {
-        return ((gcs_node_flags(node) & GCS_STATE_ARBITRATOR) == 0);
+        return (!node->stateless);
     }
 }
 
@@ -1295,7 +1354,9 @@ group_find_node_by_state (const gcs_group_t* const group,
 
         gcs_node_t* node = &group->nodes[idx];
 
-        if (node->status >= status && group_node_is_stateful (group, node))
+        if (!group_node_is_stateful(group, node)) continue;
+
+        if (node->status >= status)
         {
             donor = idx; /* potential donor */
         }
@@ -1310,7 +1371,7 @@ group_find_node_by_state (const gcs_group_t* const group,
     /* Have not found suitable donor in the same segment. */
     if (!hnss && donor >= 0) {
         if (joiner_idx == group->my_idx) {
-            gu_warn ("There are no nodes in the same segment that will ever "
+            gu_info ("There are no nodes in the same segment that will ever "
                      "be able to become donors, yet there is a suitable donor "
                      "outside. Will use that one.");
         }
@@ -1331,6 +1392,9 @@ group_find_node_by_name (const gcs_group_t* const group, int const joiner_idx,
 
     for (idx = 0; idx < group->num; idx++) {
         gcs_node_t* node = &group->nodes[idx];
+
+        if (!group_node_is_stateful(group, node)) continue;
+
         if (!strncmp(node->name, name, name_len)) {
             if (joiner_idx == idx) {
                 return -EHOSTDOWN;
@@ -1409,7 +1473,7 @@ group_for_each_donor_in_string (const gcs_group_t* const group,
          * that at least one of the nodes in the list will become available. */
         if (-EAGAIN != err) err = idx;
 
-        begin = end + 1; /* skip comma */
+        if (end) begin = end + 1; /* skip comma */
 
     } while (end != NULL);
 
@@ -1498,7 +1562,7 @@ group_find_ist_donor_by_name_in_string (
                 ret = idx;
             }
         }
-        begin = end + 1;
+        if (end) begin = end + 1;
     } while (end != NULL);
 
     if (ret == -1) {
@@ -1652,7 +1716,6 @@ gcs_group_find_donor(const gcs_group_t* group,
     return donor_idx;
 }
 
-
 /*!
  * Selects and returns the index of state transfer donor, if available.
  * Updates donor and joiner status if state transfer is possible
@@ -1728,12 +1791,24 @@ group_select_donor (gcs_group_t* group,
             assert(true == desync);
         }
     }
-    else {
-        gu_warn ("Member %d.%d (%s) requested state transfer from '%s', "
-                 "but it is impossible to select State Transfer donor: %s",
-                 joiner_idx, group->nodes[joiner_idx].segment,
-                 group->nodes[joiner_idx].name,
-                 required_donor ? donor_string : "*any*", strerror (-donor_idx));
+    else if (-donor_idx == EAGAIN) {
+        /* In case of EAGAIN the failure of selecting the donor is
+         * transient, and donor selection may succeed when the request is
+         * retried by the Joiner. Therefore print info level message
+         * instead of warning. */
+        gu_info("Member %d.%d (%s) requested state transfer from '%s', "
+                "but it is impossible to select State Transfer donor: %s",
+                joiner_idx, group->nodes[joiner_idx].segment,
+                group->nodes[joiner_idx].name,
+                required_donor ? donor_string : "*any*",
+                gcs_state_transfer_error_str(-donor_idx));
+    } else {
+        gu_warn("Member %d.%d (%s) requested state transfer from '%s', "
+                "but it is impossible to select State Transfer donor: %s",
+                joiner_idx, group->nodes[joiner_idx].segment,
+                group->nodes[joiner_idx].name,
+                required_donor ? donor_string : "*any*",
+                gcs_state_transfer_error_str(-donor_idx));
     }
 
     return donor_idx;
@@ -1744,7 +1819,7 @@ void
 gcs_group_ignore_action (gcs_group_t* group, struct gcs_act_rcvd* act)
 {
     gu_debug("Ignoring action: buf: %p, len: %zd, type: %d, sender: %d, "
-             "seqno: %lld", act->act.buf, act->act.buf_len, act->act.type,
+             "seqno: %" PRId64, act->act.buf, act->act.buf_len, act->act.type,
              act->sender_idx, act->id);
 
     if (act->act.type <= GCS_ACT_CCHANGE) {
@@ -2003,9 +2078,8 @@ group_get_node_state (const gcs_group_t* const group, long const node_idx)
     if (0 == node_idx)            flags |= GCS_STATE_FREP;
     if (node->count_last_applied) flags |= GCS_STATE_FCLA;
     if (node->bootstrap)          flags |= GCS_STATE_FBOOTSTRAP;
+    if (node->stateless)          flags |= GCS_STATE_FSTATELESS;
 #ifdef GCS_FOR_GARB
-    flags |= GCS_STATE_ARBITRATOR;
-
     int64_t const cached = GCS_SEQNO_ILL;
 #else
     int64_t const cached = /* group->cache check is needed for unit tests */
@@ -2056,6 +2130,12 @@ gcs_group_param_set(gcs_group_t& group,
             "have unintended consequences and is currently not supported. "
             "Cluster voting policy should be decided on before starting the "
             "cluster.";
+    }
+
+    if (GCS_STATELESS_KEY == key)
+    {
+        gu_throw_error(ENOTSUP) << "Setting '" << key << "' in runtime may "
+            "have unintended consequences and is currently not supported.";
     }
 
     return 1;

@@ -25,7 +25,7 @@ const std::string galera::ReplicatorSMM::Param::key_format =
 const std::string galera::ReplicatorSMM::Param::max_write_set_size =
     common_prefix + "max_ws_size";
 
-int const galera::ReplicatorSMM::MAX_PROTO_VER(10);
+int const galera::ReplicatorSMM::MAX_PROTO_VER(11);
 
 galera::ReplicatorSMM::Defaults::Defaults() : map_()
 {
@@ -116,10 +116,7 @@ galera::ReplicatorSMM::InitConfig::InitConfig(gu::Config&       conf,
 
     /* register variables and defaults from other modules */
     gcache::GCache::register_params(conf);
-    if (gcs_register_params(reinterpret_cast<gu_config_t*>(&conf)))
-    {
-        gu_throw_fatal << "Error initializing GCS parameters";
-    }
+    gcs_register_params(conf);
     Certification::register_params(conf);
     ist::register_params(conf);
 }

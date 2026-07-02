@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2012-2020 Codership Oy <info@codership.com>
+ * Copyright (C) 2012-2024 Codership Oy <info@codership.com>
  */
 
 #include "asio_tcp.hpp"
@@ -23,7 +23,7 @@ void set_recv_buf_size_helper(const gu::Config& conf, Socket& socket)
         assert(ssize_t(recv_buf_size) >= 0);
 
         socket->set_receive_buffer_size(recv_buf_size);
-        auto cur_value(socket->get_receive_buffer_size());
+        size_t cur_value(socket->get_receive_buffer_size());
         log_debug << "socket recv buf size " << cur_value;
         if (cur_value < recv_buf_size && not asio_recv_buf_warned)
         {
@@ -48,7 +48,7 @@ void set_send_buf_size_helper(const gu::Config& conf, Socket& socket)
         assert(ssize_t(send_buf_size) >= 0);
 
         socket->set_send_buffer_size(send_buf_size);
-        auto cur_value(socket->get_send_buffer_size());
+        size_t cur_value(socket->get_send_buffer_size());
         log_debug << "socket send buf size " << cur_value;
         if (cur_value < send_buf_size && not asio_send_buf_warned)
         {
@@ -74,7 +74,7 @@ gcomm::AsioTcpSocket::AsioTcpSocket(AsioProtonet& net, const gu::URI& uri)
     state_       (S_CLOSED),
     deferred_close_timer_()
 {
-    log_debug << "ctor for " << id();
+    log_debug << "ctor for " << id() << " uri " << uri;
 }
 
 gcomm::AsioTcpSocket::AsioTcpSocket(AsioProtonet& net,
@@ -92,7 +92,7 @@ gcomm::AsioTcpSocket::AsioTcpSocket(AsioProtonet& net,
     state_       (S_CLOSED),
     deferred_close_timer_()
 {
-    log_debug << "ctor for " << id();
+    log_debug << "ctor for " << id() << " uri " << uri;
 }
 
 gcomm::AsioTcpSocket::~AsioTcpSocket()
@@ -142,6 +142,7 @@ void gcomm::AsioTcpSocket::connect_handler(gu::AsioSocket& socket,
     {
         if (ec)
         {
+            log_info << "Failed to establish connection: " << ec;
             FAILED_HANDLER(ec);
             return;
         }
@@ -256,18 +257,25 @@ void gcomm::AsioTcpSocket::close()
               << " state " << state()
               << " send_q size " << send_q_.size();
 
-    if (send_q_.empty() == true || state() != S_CONNECTED)
+    if (state() == S_CONNECTED)
     {
-        socket_->close();
-        state_ = S_CLOSED;
+        state_ = S_CLOSING;
+        auto timer = std::make_shared<DeferredCloseTimer>(
+            net_.io_service_, shared_from_this());
+        deferred_close_timer_ = timer;
+        timer->start();
+        /* Shut down if there are no more messages to send. The actual closing
+         * of socket happens when either read or write handler gets called with
+         * error. */
+        if (send_q_.empty())
+        {
+            socket_->shutdown();
+        }
     }
     else
     {
-        state_ = S_CLOSING;
-        auto timer(std::make_shared<DeferredCloseTimer>(
-                       net_.io_service_, shared_from_this()));
-        deferred_close_timer_ = timer;
-        timer->start();
+        state_ = S_CLOSED;
+        socket_->close();
     }
 }
 
@@ -363,20 +371,14 @@ void gcomm::AsioTcpSocket::write_handler(gu::AsioSocket& socket,
             else if (state_ == S_CLOSING)
             {
                 log_debug << "deferred close of " << id();
-                socket_->close();
-                // deferred_close_timer_->cancel();
-                cancel_deferred_close_timer();
-                state_ = S_CLOSED;
+                become_closed();
             }
         }
     }
     else if (state_ == S_CLOSING)
     {
         log_debug << "deferred close of " << id() << " error " << ec;
-        socket_->close();
-        // deferred_close_timer_->cancel();
-        cancel_deferred_close_timer();
-        state_ = S_CLOSED;
+        become_closed();
     }
     else
     {
@@ -485,6 +487,11 @@ void gcomm::AsioTcpSocket::read_handler(gu::AsioSocket& socket,
             log_warn << "read_handler(): " << ec.message() << " ("
                      << gu::extra_error_info(ec) << ")";
         }
+        if (state() == S_CLOSING)
+        {
+            log_debug << "read handler for " << id() << " closing";
+            become_closed();
+        }
         FAILED_HANDLER(ec);
         return;
     }
@@ -572,13 +579,6 @@ size_t gcomm::AsioTcpSocket::read_completion_condition(
     Critical<AsioProtonet> crit(net_);
     if (ec)
     {
-        if (not gu::is_verbose_error(ec))
-        {
-            log_warn << "read_completion_condition(): "
-                     << ec.message() << " ("
-                     << gu::extra_error_info(ec) << ")";
-        }
-        FAILED_HANDLER(ec);
         return 0;
     }
 
@@ -654,6 +654,13 @@ void gcomm::AsioTcpSocket::cancel_deferred_close_timer()
     if (timer) timer->cancel();
 }
 
+void gcomm::AsioTcpSocket::become_closed()
+{
+    socket_->close();
+    cancel_deferred_close_timer();
+    state_ = S_CLOSED;
+}
+
 gcomm::SocketStats gcomm::AsioTcpSocket::stats() const
 {
     SocketStats ret;
@@ -688,7 +695,7 @@ gcomm::AsioTcpAcceptor::AsioTcpAcceptor(AsioProtonet& net, const gu::URI& uri)
     Acceptor        (uri),
     net_            (net),
     acceptor_       (net_.io_service_.make_acceptor(uri)),
-    accepted_socket_()
+    next_socket_()
 { }
 
 gcomm::AsioTcpAcceptor::~AsioTcpAcceptor()
@@ -704,12 +711,16 @@ void gcomm::AsioTcpAcceptor::accept_handler(
 {
     if (!error)
     {
-        auto socket(std::make_shared<AsioTcpSocket>(net_, uri_, accepted_socket));
-        socket->state_ = Socket::S_CONNECTED;
-        accepted_socket_ = socket;
-        log_debug << "accepted socket " << socket->id();
+        next_socket_->socket_ = accepted_socket;
+        /* Notify upper layer which then calls accept() to acquire ownership. */
         net_.dispatch(id(), Datagram(), ProtoUpMeta(error.value()));
-        acceptor_->async_accept(shared_from_this());
+        assert(not next_socket_);
+    }
+    if (acceptor_->is_open())
+    {
+        acceptor_->async_accept(
+            shared_from_this(),
+            next_socket_ = std::make_shared<AsioTcpSocket>(net_, uri_, nullptr));
     }
 }
 
@@ -725,7 +736,8 @@ void gcomm::AsioTcpAcceptor::listen(const gu::URI& uri)
     acceptor_->open(uri);
     set_buf_sizes(); // Must be done before listen
     acceptor_->listen(uri);
-    acceptor_->async_accept(shared_from_this());
+    next_socket_ = std::make_shared<AsioTcpSocket>(net_, uri_, nullptr);
+    acceptor_->async_accept(shared_from_this(), next_socket_);
 }
 
 std::string gcomm::AsioTcpAcceptor::listen_addr() const
@@ -741,9 +753,11 @@ void gcomm::AsioTcpAcceptor::close()
 
 gcomm::SocketPtr gcomm::AsioTcpAcceptor::accept()
 {
-    if (accepted_socket_->state() == Socket::S_CONNECTED)
-    {
-        accepted_socket_->async_receive();
-    }
-    return accepted_socket_;
+    /* Note that the socket is not flagged as connected yet, it may
+     * still be in the middle of the handshake, e.g. if TLS is used.
+     * Once the handshake is complete, connect_handler() will be called
+     * which will notify the upper layer that the socket is ready. */
+    auto ret = next_socket_;
+    next_socket_ = nullptr;
+    return ret;
 }
