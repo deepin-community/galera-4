@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2008-2019 Codership Oy <info@codership.com>
+ * Copyright (C) 2008-2025 Codership Oy <info@codership.com>
  *
  * $Id$
  */
@@ -7,6 +7,7 @@
 #include "gcs_node.hpp"
 #include "gcs_state_msg.hpp"
 #include <stdlib.h>
+#include <cinttypes>
 
 #include <gu_utils.hpp> // gu::PrintBase
 
@@ -20,7 +21,8 @@ gcs_node_init (gcs_node_t* const node,
                int const gcs_proto_ver,
                int const repl_proto_ver,
                int const appl_proto_ver,
-               gcs_segment_t const segment)
+               gcs_segment_t const segment,
+               bool const stateless)
 {
     assert(strlen(id) > 0);
     assert(strlen(id) < sizeof(node->id));
@@ -39,6 +41,7 @@ gcs_node_init (gcs_node_t* const node,
     node->repl_proto_ver = repl_proto_ver;
     node->appl_proto_ver = appl_proto_ver;
     node->segment        = segment;
+    node->stateless      = stateless;
 }
 
 /*! Move data from one node object to another */
@@ -131,18 +134,25 @@ gcs_node_record_state (gcs_node_t* node, gcs_state_msg_t* state_msg)
 void
 gcs_node_set_vote (gcs_node_t* const node,
                    gcs_seqno_t const seqno,
-                   int64_t     const vote)
+                   int64_t     const vote,
+                   int         const gcs_proto)
 {
     assert(0 == vote || seqno >= node->last_applied);
     assert(seqno > node->vote_seqno);
 
-    gcs_seqno_t const min_seqno(std::max(node->last_applied, node->vote_seqno));
+    gcs_seqno_t const min_seqno =
+        gcs_proto >= 4
+        ? node->vote_seqno
+        : std::max(node->last_applied, node->vote_seqno);
 
     if (gu_unlikely(seqno <= min_seqno)) {
         gu_warn ("Received bogus VOTE message: %lld.%0llx, from node %s, "
                  "expected > %lld. Ignoring.",
                  (long long)seqno, (long long)vote, node->id,
                  (long long)min_seqno);
+        /* we should not be here: gcs_group_handle_vote_msg() should have
+         * taken care of it. */
+        assert(0);
     }
     else {
         node->vote_seqno = seqno;
@@ -185,10 +195,10 @@ gcs_node_update_status (gcs_node_t* node, const gcs_state_quorum_t* quorum)
             else {
                 // gap in sequence numbers, needs a snapshot, demote status
                 if (node->status > GCS_NODE_STATE_PRIM) {
-                    gu_info ("'%s' demoted %s->PRIMARY due to gap in history: "
-                             "%lld - %lld",
-                             node->name, gcs_node_state_to_str(node->status),
-                             node_act_id, quorum->act_id);
+                    gu_info("'%s' demoted %s->PRIMARY due to gap in history: "
+                            "%" PRId64 " - %" PRId64,
+                            node->name, gcs_node_state_to_str(node->status),
+                            node_act_id, quorum->act_id);
                 }
                 node->status = GCS_NODE_STATE_PRIM;
             }
@@ -268,8 +278,8 @@ gcs_node_update_status (gcs_node_t* node, const gcs_state_quorum_t* quorum)
      * subsequent configuration changes. */
     node->bootstrap = false;
 
-    node->arbitrator = (gcs_state_msg_flags (node->state_msg) &
-                        GCS_STATE_ARBITRATOR);
+    node->stateless = (gcs_state_msg_flags (node->state_msg) &
+                       GCS_STATE_FSTATELESS);
 }
 
 void
@@ -290,5 +300,5 @@ gcs_node_print(std::ostream& os, const gcs_node_t& node)
        << "status:\t " << gcs_node_state_to_str(node.status) << '\n'
        << "segment:  " << int(node.segment) << '\n'
        << "bootstrp: " << (node.bootstrap ? "YES" : "NO") << '\n'
-       << "arbitr: "   << (node.arbitrator ? "YES" : "NO");
+       << "arbitr: "   << (node.stateless ? "YES" : "NO");
 }
